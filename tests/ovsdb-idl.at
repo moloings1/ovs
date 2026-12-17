@@ -3192,3 +3192,57 @@ AT_CHECK([grep -qE "assertion !.*txn->assert_read_only failed" stderr])
 
 OVSDB_SERVER_SHUTDOWN
 AT_CLEANUP
+
+# OVSDB_CHECK_IDL_ROW_CALLBACKS(TITLE, PRE-TXNS, COMMANDS, OUTPUT, [KEYWORDS])
+#
+# Runs the "idl" command with --row-callbacks, which registers insert, modify
+# and delete callbacks on the "simple" and "link1" tables and logs each one as
+# the IDL applies it.  Only the callback output is checked.
+m4_define([OVSDB_CHECK_IDL_ROW_CALLBACKS],
+  [AT_SETUP([ovsdb-idl - $1 - C])
+   AT_KEYWORDS([ovsdb server idl row-callbacks positive $5])
+   OVSDB_START_IDLTEST
+   m4_if([$2], [], [],
+     [AT_CHECK([ovsdb-client transact unix:socket $2], [0], [ignore], [ignore])])
+   AT_CHECK([test-ovsdb '-vPATTERN:console:test-ovsdb|%c|%m' -vjsonrpc -t10 --row-callbacks idl unix:socket $3],
+            [0], [stdout], [ignore])
+   AT_CHECK([grep callback stdout | sort | uuidfilt], [0], [$4])
+   OVSDB_SERVER_SHUTDOWN
+   AT_CLEANUP])
+
+OVSDB_CHECK_IDL_ROW_CALLBACKS([row callbacks, insert modify delete],
+  [['["idltest",
+      {"op": "insert",
+       "table": "simple",
+       "row": {"i": 1, "s": "one", "ia": ["set", [1, 2]]}},
+      {"op": "insert",
+       "table": "link1",
+       "uuid-name": "a",
+       "row": {"i": 10, "k": ["named-uuid", "a"]}}]']],
+  [['["idltest",
+      {"op": "update",
+       "table": "simple",
+       "where": [["i", "==", 1]],
+       "row": {"s": "ONE", "ia": ["set", [1, 2, 3]]}}]' \
+    '["idltest",
+      {"op": "mutate",
+       "table": "link1",
+       "where": [["i", "==", 10]],
+       "mutations": [["i", "+=", 5]]}]' \
+    '["idltest",
+      {"op": "insert",
+       "table": "simple",
+       "row": {"i": 9, "s": "nine"}}]' \
+    '["idltest",
+      {"op": "delete",
+       "table": "simple",
+       "where": [["i", "==", 1]]}]']],
+  [[000: callback insert new: table link1: i=10 k=10 uuid=<0>
+000: callback insert new: table simple: i=1 b=false s=one ia=[1 2] uuid=<1>
+002: callback modify new: table simple: i=1 b=false s=ONE ia=[1 2 3] uuid=<1>
+002: callback modify old: table simple: i=1 b=false s=one ia=[1 2] uuid=<1>
+004: callback modify new: table link1: i=15 k=15 uuid=<0>
+004: callback modify old: table link1: i=10 k=15 uuid=<0>
+006: callback insert new: table simple: i=9 b=false s=nine ia=[] uuid=<2>
+008: callback delete old: table simple: i=1 b=false s=ONE ia=[1 2 3] uuid=<1>
+]])

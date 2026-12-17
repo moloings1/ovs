@@ -172,6 +172,8 @@ static void ovsdb_idl_destroy_all_set_op_lists(struct ovsdb_idl_row *);
 
 static void ovsdb_idl_row_parse(struct ovsdb_idl_row *);
 static void ovsdb_idl_row_unparse(struct ovsdb_idl_row *);
+static struct ovsdb_idl_row *ovsdb_idl_row_copy(const struct ovsdb_idl_row *);
+static void ovsdb_idl_row_destroy_copy(struct ovsdb_idl_row *);
 static void ovsdb_idl_row_clear_old(struct ovsdb_idl_row *);
 static void ovsdb_idl_row_clear_new(struct ovsdb_idl_row *);
 static void ovsdb_idl_row_clear_arcs(struct ovsdb_idl_row *, bool destroy_dsts);
@@ -314,6 +316,10 @@ ovsdb_idl_create_unconnected(const struct ovsdb_idl_class *class,
         table->in_server_schema = false;
         table->req_cond = NULL;
         shash_init(&table->schema_columns);
+        table->insert_cb = NULL;
+        table->modify_cb = NULL;
+        table->delete_cb = NULL;
+        table->cb_aux = NULL;
     }
 
     return idl;
@@ -1456,6 +1462,36 @@ ovsdb_idl_track_add_all(struct ovsdb_idl *idl)
     }
 }
 
+/* Registers the row update callbacks to invoke as updates to the table with
+ * class 'tc' are applied to 'idl'.  Any of 'insert_cb', 'modify_cb' and
+ * 'delete_cb' may be null, in which case that operation is not registered.
+ * 'aux' is passed to each callback.  Calling this function again for the same
+ * table replaces the previously registered callbacks.
+ *
+ * This does not change what 'idl' replicates: the caller must arrange for the
+ * table to be replicated, and a modify callback only fires for columns with
+ * OVSDB_IDL_ALERT.
+ *
+ * This function should be called between ovsdb_idl_create() and the first call
+ * to ovsdb_idl_run().
+ */
+void
+ovsdb_idl_set_table_callbacks(struct ovsdb_idl *idl,
+                              const struct ovsdb_idl_table_class *tc,
+                              ovsdb_idl_row_insert_cb *insert_cb,
+                              ovsdb_idl_row_modify_cb *modify_cb,
+                              ovsdb_idl_row_delete_cb *delete_cb, void *aux)
+{
+    struct ovsdb_idl_table *table = ovsdb_idl_table_from_class(idl, tc);
+
+    ovs_assert(table);
+
+    table->insert_cb = insert_cb;
+    table->modify_cb = modify_cb;
+    table->delete_cb = delete_cb;
+    table->cb_aux = aux;
+}
+
 /* Returns true if 'table' has any tracked column. */
 bool
 ovsdb_idl_track_is_set(struct ovsdb_idl_table *table)
@@ -2018,6 +2054,59 @@ ovsdb_idl_row_unparse(struct ovsdb_idl_row *row)
         (c->unparse)(row);
     }
     row->parsed = false;
+}
+
+/* Returns a detached, parsed copy of 'row', which must not be an orphan.
+ *
+ * The copy owns a deep copy of 'row''s committed data.  It is not inserted
+ * into its table's 'rows' hmap, it is not added to any index, and it has no
+ * arcs: parsing it does not disturb the reference graph, in the same way that
+ * parsing an index row does not (see ovsdb_idl_get_row_arc()).  Reference
+ * columns in the copy therefore point to the rows they name as those rows
+ * exist now, not to historical versions of them.
+ *
+ * This is used to hand a row update callback the version of a row that
+ * preceded the update being applied.  The caller must free the copy with
+ * ovsdb_idl_row_destroy_copy(). */
+static struct ovsdb_idl_row *
+ovsdb_idl_row_copy(const struct ovsdb_idl_row *row)
+{
+    const struct ovsdb_idl_table_class *class = row->table->class_;
+    struct ovsdb_idl_row *copy = ovsdb_idl_row_create__(class);
+
+    ovs_assert(!ovsdb_idl_row_is_orphan(row));
+
+    copy->uuid = row->uuid;
+    copy->table = row->table;
+    copy->is_copy = true;
+
+    copy->old_datum = xmalloc(class->n_columns * sizeof *copy->old_datum);
+    for (size_t i = 0; i < class->n_columns; i++) {
+        ovsdb_datum_clone(&copy->old_datum[i], &row->old_datum[i]);
+    }
+    copy->new_datum = copy->old_datum;
+
+    ovsdb_idl_row_parse(copy);
+
+    return copy;
+}
+
+/* Frees 'copy', which must have been returned by ovsdb_idl_row_copy(). */
+static void
+ovsdb_idl_row_destroy_copy(struct ovsdb_idl_row *copy)
+{
+    const struct ovsdb_idl_table_class *class = copy->table->class_;
+
+    ovs_assert(copy->is_copy);
+    ovs_assert(ovs_list_is_empty(&copy->src_arcs));
+    ovs_assert(ovs_list_is_empty(&copy->dst_arcs));
+
+    ovsdb_idl_row_unparse(copy);
+    for (size_t i = 0; i < class->n_columns; i++) {
+        ovsdb_datum_destroy(&copy->old_datum[i], &class->columns[i].type);
+    }
+    free(copy->old_datum);
+    free(copy);
 }
 
 /* The OVSDB-IDL Compound Indexes feature allows for the creation of custom
@@ -2598,6 +2687,11 @@ ovsdb_idl_insert_row(struct ovsdb_idl_row *row, const struct shash *data)
      * than one inserted row. */
     ovsdb_idl_row_mark_backrefs_for_reparsing(row);
     ovsdb_idl_add_to_indexes(row);
+
+    /* Notify the client now that 'row' is fully parsed and indexed. */
+    if (row->table->insert_cb) {
+        row->table->insert_cb(row, row->table->cb_aux);
+    }
 }
 
 static void
@@ -2607,6 +2701,17 @@ ovsdb_idl_delete_row(struct ovsdb_idl_row *row)
     if (!ovs_list_is_empty(&row->reparse_node)) {
         ovsdb_idl_row_parse(row);
     }
+
+    /* Notify the client before any of 'row' is torn down.  Here 'row' is
+     * still fully parsed, its datums are intact and its arcs are still in
+     * place, so the callback can read it like any other row.  Once
+     * ovsdb_idl_row_destroy() has run, its committed data is either gone or
+     * has been moved to 'tracked_old_datum', and it is no longer in its
+     * table. */
+    if (row->table->delete_cb) {
+        row->table->delete_cb(row, row->table->cb_aux);
+    }
+
     ovsdb_idl_remove_from_indexes(row);
     ovsdb_idl_row_clear_arcs(row, true);
     ovsdb_idl_row_destroy(row);
@@ -2618,6 +2723,16 @@ static bool
 ovsdb_idl_modify_row(struct ovsdb_idl_row *row, const struct shash *values,
                      bool xor)
 {
+    struct ovsdb_idl_table *table = row->table;
+    struct ovsdb_idl_row *old_row = NULL;
+
+    /* Snapshot 'row' before it is unparsed and its datums are overwritten in
+     * place: this is the only point at which the pre-modification version of
+     * the row still exists. */
+    if (table->modify_cb) {
+        old_row = ovsdb_idl_row_copy(row);
+    }
+
     ovsdb_idl_remove_from_indexes(row);
     ovsdb_idl_row_unparse(row);
     ovsdb_idl_row_clear_arcs(row, true);
@@ -2625,6 +2740,17 @@ ovsdb_idl_modify_row(struct ovsdb_idl_row *row, const struct shash *values,
                                         OVSDB_IDL_CHANGE_MODIFY);
     ovsdb_idl_row_parse(row);
     ovsdb_idl_add_to_indexes(row);
+
+    if (old_row) {
+        /* Report only updates that the IDL itself considers changes, i.e.
+         * that bump the change sequence number.  An update that touches no
+         * OVSDB_IDL_ALERT column is invisible to the rest of the IDL and is
+         * invisible here too. */
+        if (changed) {
+            table->modify_cb(old_row, row, table->cb_aux);
+        }
+        ovsdb_idl_row_destroy_copy(old_row);
+    }
 
     return changed;
 }
@@ -2673,14 +2799,18 @@ ovsdb_idl_get_row_arc(struct ovsdb_idl_row *src,
 
     dst_table = ovsdb_idl_table_from_class(idl, dst_table_class);
     dst = ovsdb_idl_get_row(dst_table, dst_uuid);
-    if (idl->txn || is_index_row(src)) {
-        /* There are two cases we should not update any arcs:
+    if (idl->txn || is_index_row(src) || src->is_copy) {
+        /* There are three cases we should not update any arcs:
          *
          * 1. We're being called from ovsdb_idl_txn_write(). We must not update
          * any arcs, because the transaction will be backed out at commit or
          * abort time and we don't want our graph screwed up.
          *
          * 2. The row is used as an index for querying purpose only.
+         *
+         * 3. The row is a detached copy of a replicated row, made to pass the
+         * pre-modification version of that row to a row update callback.  It
+         * is about to be freed and must not appear in the reference graph.
          *
          * In these cases, just return the destination row, if there is one and
          * it has not been deleted. */

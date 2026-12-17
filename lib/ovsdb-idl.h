@@ -245,6 +245,72 @@ bool ovsdb_idl_track_is_updated(const struct ovsdb_idl_row *row,
                                 const struct ovsdb_idl_column *column);
 void ovsdb_idl_track_clear(struct ovsdb_idl *);
 
+/* Row update callbacks.
+ * ====================
+ *
+ * The change tracking functions above are level-driven: the client scans
+ * every tracked table once per ovsdb_idl_run() cycle looking for rows that
+ * changed, and it only ever sees the post-update value of a modified row.
+ * The callbacks registered here are edge-driven instead: the IDL invokes them
+ * as it applies each update, and a modify callback receives the row as it was
+ * before the update as well as the row as it is after.  This mirrors the
+ * notify() hook that the Python IDL has had for a long time.
+ *
+ * Which arguments a callback receives follows the operation, as in Python:
+ *
+ *    - insert: the new row only.
+ *    - modify: the old row and the new row.
+ *    - delete: the old row only.
+ *
+ * Lifetime of the row pointers
+ * ----------------------------
+ *
+ * IMPORTANT: the rows passed to a callback do not survive the callback.  The
+ * 'old_row' passed to a modify callback is a detached copy that the IDL frees
+ * as soon as the callback returns, and the row passed to a delete callback is
+ * destroyed immediately afterwards.  A client that needs any of this data
+ * later must copy it out itself; retaining the pointer is a use-after-free.
+ *
+ * The 'old_row' copy handed to a modify callback is not part of its table and
+ * is not in any index, so it must not be passed to ovsdb_idl_next_row(), to
+ * the transaction functions, or to an index lookup.  It is safe to read with
+ * ovsdb_idl_read() and with the typed accessors that ovsdb-idlc generates.
+ * Reference columns in the copy resolve to the current rows they name, not to
+ * historical versions of them, in the same way that index rows do.
+ *
+ * What is and is not reported
+ * ---------------------------
+ *
+ *    - A modify callback fires only when a column with OVSDB_IDL_ALERT set
+ *      actually changed value, that is, under the same condition that makes
+ *      ovsdb_idl_get_seqno() change.  Updates that only touch write-only
+ *      columns (see ovsdb_idl_omit_alert()) are not reported.
+ *
+ *    - Flushing the replica is not a database change and is not reported.  No
+ *      delete callbacks are issued when the connection to the server drops,
+ *      when the IDL reconnects and re-fetches its contents, or when the IDL
+ *      is destroyed.
+ *
+ *    - The server echoes back the client's own committed transactions, so a
+ *      client sees callbacks for changes it made itself.  The IDL does not
+ *      distinguish these; a client that cares must do so itself.
+ *
+ * Callbacks must not modify the database, start or commit a transaction, or
+ * call ovsdb_idl_run() reentrantly. */
+
+typedef void ovsdb_idl_row_insert_cb(const struct ovsdb_idl_row *new_row,
+                                     void *aux);
+typedef void ovsdb_idl_row_modify_cb(const struct ovsdb_idl_row *old_row,
+                                     const struct ovsdb_idl_row *new_row,
+                                     void *aux);
+typedef void ovsdb_idl_row_delete_cb(const struct ovsdb_idl_row *old_row,
+                                     void *aux);
+
+void ovsdb_idl_set_table_callbacks(
+    struct ovsdb_idl *, const struct ovsdb_idl_table_class *,
+    ovsdb_idl_row_insert_cb *, ovsdb_idl_row_modify_cb *,
+    ovsdb_idl_row_delete_cb *, void *aux);
+
 void ovsdb_idl_set_write_changed_only(struct ovsdb_idl *idl,
                                       const struct ovsdb_idl_column *column,
                                       bool enable);

@@ -64,6 +64,7 @@ struct test_ovsdb_pvt_context {
     bool write_changed_only;
     bool assert_read_only;
     bool track;
+    bool row_callbacks;
 };
 
 /* Magic to pass to ovsdb_log_open(). */
@@ -92,11 +93,13 @@ parse_options(int argc, char *argv[], struct test_ovsdb_pvt_context *pvt)
 {
     enum {
         OPT_MAGIC = CHAR_MAX + 1,
+        OPT_ROW_CALLBACKS
     };
     static const struct option long_options[] = {
         {"timeout", required_argument, NULL, 't'},
         {"verbose", optional_argument, NULL, 'v'},
         {"change-track", optional_argument, NULL, 'c'},
+        {"row-callbacks", no_argument, NULL, OPT_ROW_CALLBACKS},
         {"write-changed-only", optional_argument, NULL, 'w'},
         {"assert-read-only", optional_argument, NULL, 'r'},
         {"magic", required_argument, NULL, OPT_MAGIC},
@@ -145,6 +148,10 @@ parse_options(int argc, char *argv[], struct test_ovsdb_pvt_context *pvt)
 
         case OPT_MAGIC:
             magic = optarg;
+            break;
+
+        case OPT_ROW_CALLBACKS:
+            pvt->row_callbacks = true;
             break;
 
         case '?':
@@ -262,7 +269,10 @@ usage(void)
            "  -t, --timeout=SECS          give up after SECS seconds\n"
            "  -h, --help                  display this help message\n"
            "  -c, --change-track          used with the 'idl' command to\n"
-           "                              enable tracking of IDL changes\n");
+           "                              enable tracking of IDL changes\n"
+           "  --row-callbacks             used with the 'idl' command to\n"
+           "                              register row update callbacks on\n"
+           "                              the simple and link1 tables\n");
     exit(EXIT_SUCCESS);
 }
 
@@ -2349,6 +2359,100 @@ print_idl(struct ovsdb_idl *idl, int step, bool terse)
     }
 }
 
+/* Row update callbacks, enabled by --row-callbacks.
+ *
+ * These print each insert/modify/delete as the IDL applies it, so that the
+ * ordering and the old-vs-new contents of a modify are both visible.  'aux'
+ * points at the 'step' counter in do_idl(). */
+
+static void
+print_cb_row_simple(const struct ovsdb_idl_row *row, const char *event,
+                    const char *which, int step)
+{
+    const struct idltest_simple *s =
+        CONTAINER_OF(row, struct idltest_simple, header_);
+    struct ds msg = DS_EMPTY_INITIALIZER;
+
+    ds_put_format(&msg, "%03d: callback %s %s: table simple:", step, event,
+                  which);
+    ds_put_format(&msg, " i=%"PRId64" b=%s s=%s",
+                  s->i, s->b ? "true" : "false", s->s);
+    ds_put_cstr(&msg, " ia=[");
+    for (size_t i = 0; i < s->n_ia; i++) {
+        ds_put_format(&msg, "%s%"PRId64, i ? " " : "", s->ia[i]);
+    }
+    ds_put_format(&msg, "] uuid="UUID_FMT, UUID_ARGS(&row->uuid));
+
+    print_and_log("%s", ds_cstr(&msg));
+    ds_destroy(&msg);
+}
+
+static void
+print_cb_row_link1(const struct ovsdb_idl_row *row, const char *event,
+                   const char *which, int step)
+{
+    const struct idltest_link1 *l1 =
+        CONTAINER_OF(row, struct idltest_link1, header_);
+    struct ds msg = DS_EMPTY_INITIALIZER;
+
+    ds_put_format(&msg, "%03d: callback %s %s: table link1:", step, event,
+                  which);
+    ds_put_format(&msg, " i=%"PRId64" k=", l1->i);
+    if (l1->k) {
+        ds_put_format(&msg, "%"PRId64, l1->k->i);
+    } else {
+        ds_put_cstr(&msg, "-");
+    }
+    ds_put_format(&msg, " uuid="UUID_FMT, UUID_ARGS(&row->uuid));
+
+    print_and_log("%s", ds_cstr(&msg));
+    ds_destroy(&msg);
+}
+
+static void
+idl_cb_insert_simple(const struct ovsdb_idl_row *new_row, void *aux)
+{
+    print_cb_row_simple(new_row, "insert", "new", *(int *) aux);
+}
+
+static void
+idl_cb_modify_simple(const struct ovsdb_idl_row *old_row,
+                     const struct ovsdb_idl_row *new_row, void *aux)
+{
+    int step = *(int *) aux;
+
+    print_cb_row_simple(old_row, "modify", "old", step);
+    print_cb_row_simple(new_row, "modify", "new", step);
+}
+
+static void
+idl_cb_delete_simple(const struct ovsdb_idl_row *old_row, void *aux)
+{
+    print_cb_row_simple(old_row, "delete", "old", *(int *) aux);
+}
+
+static void
+idl_cb_insert_link1(const struct ovsdb_idl_row *new_row, void *aux)
+{
+    print_cb_row_link1(new_row, "insert", "new", *(int *) aux);
+}
+
+static void
+idl_cb_modify_link1(const struct ovsdb_idl_row *old_row,
+                    const struct ovsdb_idl_row *new_row, void *aux)
+{
+    int step = *(int *) aux;
+
+    print_cb_row_link1(old_row, "modify", "old", step);
+    print_cb_row_link1(new_row, "modify", "new", step);
+}
+
+static void
+idl_cb_delete_link1(const struct ovsdb_idl_row *old_row, void *aux)
+{
+    print_cb_row_link1(old_row, "delete", "old", *(int *) aux);
+}
+
 static void
 print_idl_track(struct ovsdb_idl *idl, int step, bool terse)
 {
@@ -2826,6 +2930,15 @@ do_idl(struct ovs_cmdl_context *ctx)
 
     if (pvt->track) {
         ovsdb_idl_track_add_all(idl);
+    }
+
+    if (pvt->row_callbacks) {
+        ovsdb_idl_set_table_callbacks(
+            idl, &idltest_table_simple, idl_cb_insert_simple,
+            idl_cb_modify_simple, idl_cb_delete_simple, &step);
+        ovsdb_idl_set_table_callbacks(
+            idl, &idltest_table_link1, idl_cb_insert_link1,
+            idl_cb_modify_link1, idl_cb_delete_link1, &step);
     }
 
     if (pvt->write_changed_only) {

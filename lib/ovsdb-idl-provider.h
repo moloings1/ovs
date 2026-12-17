@@ -76,6 +76,10 @@ struct ovsdb_idl_row {
     struct ovsdb_datum *old_datum; /* Committed data (null if orphaned). */
     bool persist_uuid;          /* Persist 'uuid' during insert txn if set. */
     bool parsed; /* Whether the row is parsed. */
+    bool is_copy; /* Detached copy of a row, owning its own datums and not
+                   * present in its table's 'rows' hmap or in any index.  Used
+                   * to hand the pre-modification version of a row to a row
+                   * update callback.  See ovsdb_idl_row_copy(). */
     struct ovs_list reparse_node; /* Rows that needs to be re-parsed due to
                                    * insertion of a referenced row. */
 
@@ -133,6 +137,14 @@ struct ovsdb_idl_table {
 
     struct ovsdb_idl_condition *req_cond; /* User requested monitor
                                            * condition. */
+
+    /* Row update callbacks, registered with ovsdb_idl_set_table_callbacks().
+     * Any of them may be null, in which case that operation is not
+     * reported. */
+    ovsdb_idl_row_insert_cb *insert_cb;
+    ovsdb_idl_row_modify_cb *modify_cb;
+    ovsdb_idl_row_delete_cb *delete_cb;
+    void *cb_aux;   /* Passed to each of the above. */
 };
 
 struct ovsdb_idl_class {
